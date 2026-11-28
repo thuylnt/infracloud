@@ -1,0 +1,10 @@
+codec,source,ratio
+gzip,micro-benchmark,3.48924
+lz4,micro-benchmark,1.99731
+none,micro-benchmark,1.0
+snappy,micro-benchmark,2.12598
+zstd,micro-benchmark,3.65237
+gzip,stored in HDFS,3.426245582465948
+lz4,stored in HDFS,2.060676522373081
+snappy,stored in HDFS,2.1180336675093003
+zstd,stored in HDFS,3.6410718962086053

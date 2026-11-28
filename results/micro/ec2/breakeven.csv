@@ -1,0 +1,5 @@
+codec,level,ratio,comp_mibps,decomp_mibps,breakeven_mibps_1core,breakeven_mbit_1core,breakeven_mibps_2core,breakeven_mbit_2core,pays_off_ebs_baseline_312Mbit,pays_off_ebs_gp3_volume_125MBps,pays_off_net_baseline_390Mbit,pays_off_net_burst_12500Mbit,pays_off_net_1Gbit_tc,pays_off_net_100Mbit_tc
+zstd,3,3.6524,199.81,800.45,116.12,974.1,232.23,1948.1,yes,yes,yes,no,yes,yes
+gzip,6,3.4892,22.58,269.21,14.86,124.7,29.73,249.4,no,no,no,no,no,yes
+snappy,,2.1260,384.87,702.61,131.70,1104.8,263.39,2209.5,yes,yes,yes,no,yes,yes
+lz4,1,1.9973,204.35,949.32,83.96,704.3,167.92,1408.7,yes,yes,yes,no,yes,yes

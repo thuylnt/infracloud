@@ -1,0 +1,17 @@
+# The repo is edited on Windows and executed on Linux. A shell script that
+# reaches EC2 with CRLF line endings fails as
+#     /usr/bin/env: 'bash\r': No such file or directory
+# which names neither the file nor the real cause. Normalise on commit and
+# check these out with LF everywhere, whatever the contributor's autocrlf is.
+* text=auto eol=lf
+
+*.sh      text eol=lf
+*.py      text eol=lf
+*.yaml    text eol=lf
+*.yml     text eol=lf
+*.md      text eol=lf
+*.csv     text eol=lf
+*.txt     text eol=lf
+
+*.pdf     binary
+*.png     binary

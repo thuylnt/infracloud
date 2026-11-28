@@ -1,0 +1,339 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  4-node Spark/HDFS cluster in a spread placement group, single AZ, for the InfraCloud data compression study.
+
+Parameters:
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 key pair for SSH access to every node.
+
+  SshCidr:
+    Type: String
+    Description: >
+      CIDR allowed to reach port 22. Use your own address: `curl -s ifconfig.me`
+      then append /32. Prefixes shorter than /8 are refused, so 0.0.0.0/0 is
+      not accepted: the cluster has passwordless sudo and no other defence.
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/(3[0-2]|[12]\d|[89])$
+    ConstraintDescription: Must be a CIDR of /8 or narrower, e.g. 203.0.113.4/32
+
+  UbuntuAmi:
+    Type: AWS::EC2::Image::Id
+    Description: >
+      Ubuntu 22.04 AMI id
+
+  MasterInstanceType:
+    Type: String
+    Default: m7i-flex.large
+
+  WorkerInstanceType:
+    Type: String
+    Default: m7i-flex.large
+    Description: >
+      Was m6i.xlarge
+
+  DataVolumeGiB:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    Description: >
+      Per-worker gp3 data volume. With sizes_gb 1/2/5/10 the datasets are
+      ~45 GiB logical, ~91 GiB after replication 2, so ~30 GiB per worker,
+
+Resources:
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-igw"}]
+
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref Igw
+
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-subnet"}]
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+
+  SubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref RouteTable
+
+  ClusterSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: InfraCloud cluster, SSH in, free traffic within the group
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SshCidr
+          Description: SSH from one address only
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-sg"}]
+
+  ClusterSgSelfIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ClusterSg
+      IpProtocol: "-1"
+      SourceSecurityGroupId: !Ref ClusterSg
+      Description: All traffic between cluster members
+
+  SpreadGroup:
+    Type: AWS::EC2::PlacementGroup
+    Properties:
+      Strategy: spread
+
+  Master:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref MasterInstanceType
+      ImageId: !Ref UbuntuAmi
+      KeyName: !Ref KeyName
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ClusterSg]
+      PlacementGroupName: !Ref SpreadGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 50, VolumeType: gp3, DeleteOnTermination: true}
+      UserData:
+        Fn::Base64: |
+          set -x
+          hostnamectl set-hostname master
+          timedatectl set-ntp true
+
+          mkdir -p /data/spark-local
+          chown -R ubuntu:ubuntu /data
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-master"}
+        - {Key: Role, Value: master}
+
+  Worker1:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref WorkerInstanceType
+      ImageId: !Ref UbuntuAmi
+      KeyName: !Ref KeyName
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ClusterSg]
+      PlacementGroupName: !Ref SpreadGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 20, VolumeType: gp3, DeleteOnTermination: true}
+        - DeviceName: /dev/sdb
+          Ebs:
+            VolumeSize: !Ref DataVolumeGiB
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: |
+          set -x
+          hostnamectl set-hostname worker1
+          timedatectl set-ntp true
+
+          DEV=""
+          for d in /dev/nvme*n1; do
+            [ -b "$d" ] || continue
+            [ "$(lsblk -no MOUNTPOINT "$d" | tr -d ' \n')" = "" ] || continue
+            [ "$(lsblk -no NAME "$d" | wc -l)" = "1" ] || continue
+            DEV="$d"; break
+          done
+          if [ -n "$DEV" ]; then
+            blkid "$DEV" >/dev/null 2>&1 || mkfs.ext4 -L icdata "$DEV"
+            mkdir -p /data
+            grep -q icdata /etc/fstab || \
+              echo "LABEL=icdata /data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+            mount /data
+            mkdir -p /data/hdfs/dn /data/spark-local
+            chown -R ubuntu:ubuntu /data
+          fi
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-worker1"}
+        - {Key: Role, Value: worker}
+
+  Worker2:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref WorkerInstanceType
+      ImageId: !Ref UbuntuAmi
+      KeyName: !Ref KeyName
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ClusterSg]
+      PlacementGroupName: !Ref SpreadGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 20, VolumeType: gp3, DeleteOnTermination: true}
+        - DeviceName: /dev/sdb
+          Ebs:
+            VolumeSize: !Ref DataVolumeGiB
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: |
+          set -x
+          hostnamectl set-hostname worker2
+          timedatectl set-ntp true
+          DEV=""
+          for d in /dev/nvme*n1; do
+            [ -b "$d" ] || continue
+            [ "$(lsblk -no MOUNTPOINT "$d" | tr -d ' \n')" = "" ] || continue
+            [ "$(lsblk -no NAME "$d" | wc -l)" = "1" ] || continue
+            DEV="$d"; break
+          done
+          if [ -n "$DEV" ]; then
+            blkid "$DEV" >/dev/null 2>&1 || mkfs.ext4 -L icdata "$DEV"
+            mkdir -p /data
+            grep -q icdata /etc/fstab || \
+              echo "LABEL=icdata /data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+            mount /data
+            mkdir -p /data/hdfs/dn /data/spark-local
+            chown -R ubuntu:ubuntu /data
+          fi
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-worker2"}
+        - {Key: Role, Value: worker}
+
+  Worker3:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref WorkerInstanceType
+      ImageId: !Ref UbuntuAmi
+      KeyName: !Ref KeyName
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref ClusterSg]
+      PlacementGroupName: !Ref SpreadGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: {VolumeSize: 20, VolumeType: gp3, DeleteOnTermination: true}
+        - DeviceName: /dev/sdb
+          Ebs:
+            VolumeSize: !Ref DataVolumeGiB
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: |
+          set -x
+          hostnamectl set-hostname worker3
+          timedatectl set-ntp true
+          DEV=""
+          for d in /dev/nvme*n1; do
+            [ -b "$d" ] || continue
+            [ "$(lsblk -no MOUNTPOINT "$d" | tr -d ' \n')" = "" ] || continue
+            [ "$(lsblk -no NAME "$d" | wc -l)" = "1" ] || continue
+            DEV="$d"; break
+          done
+          if [ -n "$DEV" ]; then
+            blkid "$DEV" >/dev/null 2>&1 || mkfs.ext4 -L icdata "$DEV"
+            mkdir -p /data
+            grep -q icdata /etc/fstab || \
+              echo "LABEL=icdata /data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+            mount /data
+            mkdir -p /data/hdfs/dn /data/spark-local
+            chown -R ubuntu:ubuntu /data
+          fi
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-worker3"}
+        - {Key: Role, Value: worker}
+
+  Worker1IdleStop:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Stop worker1 after 12 h below 5% CPU
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: InstanceId, Value: !Ref Worker1}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 144
+      Threshold: 5
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Sub "arn:aws:automate:${AWS::Region}:ec2:stop"]
+
+  Worker2IdleStop:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Stop worker2 after 12 h below 5% CPU
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: InstanceId, Value: !Ref Worker2}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 144
+      Threshold: 5
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Sub "arn:aws:automate:${AWS::Region}:ec2:stop"]
+
+  Worker3IdleStop:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Stop worker3 after 12 h below 5% CPU
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: InstanceId, Value: !Ref Worker3}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 144
+      Threshold: 5
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Sub "arn:aws:automate:${AWS::Region}:ec2:stop"]
+
+Outputs:
+
+  MasterPublicIp:
+    Value: !GetAtt Master.PublicIp
+  MasterPrivateIp:
+    Value: !GetAtt Master.PrivateIp
+  Worker1PublicIp:
+    Value: !GetAtt Worker1.PublicIp
+  Worker2PublicIp:
+    Value: !GetAtt Worker2.PublicIp
+  Worker3PublicIp:
+    Value: !GetAtt Worker3.PublicIp
+  Worker1PrivateIp:
+    Value: !GetAtt Worker1.PrivateIp
+  Worker2PrivateIp:
+    Value: !GetAtt Worker2.PrivateIp
+  Worker3PrivateIp:
+    Value: !GetAtt Worker3.PrivateIp
+
+  PlacementGroup:
+    Description: Pass this to the describe-* commands that evidence the requirement
+    Value: !Ref SpreadGroup
+
+  AvailabilityZone:
+    Value: !GetAtt Subnet.AvailabilityZone

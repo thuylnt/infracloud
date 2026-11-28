@@ -1,0 +1,5 @@
+cramjam>=2.8
+PyYAML>=6.0
+
+pandas>=2.0
+matplotlib>=3.7

@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+.ruff_cache/
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
+
+# Written by make_inventory.sh from the live stack; holds instance IP addresses.
+infra/inventory.env
+infra/ssh_config
+infra/hosts.fragment
+infra/laptop.env
+
+# Per-second monitor samples: a few hundred MB per campaign, and every number
+# the report uses is already integrated into results/main/run_metrics.csv.
+results/main/mon/
+results/*/mon/
+
+# Result tarballs downloaded from the cluster.
+*.tar.gz

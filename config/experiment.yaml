@@ -1,0 +1,139 @@
+# InfraCloud compression study - single source of experimental parameters.
+
+meta:
+  schema_version: "1.2.0"
+  engine: spark            # the brief allows Hadoop MapReduce or Spark; we chose Spark
+  cluster: aws-ec2         # docker-local | aws-ec2, recorded in every row
+
+# --------------------------------------------------------------------------
+# Dataset
+# --------------------------------------------------------------------------
+dataset:
+  base_path: "hdfs:///data"
+  profile: log
+  entropy_hex_chars: 12
+  part_mb: 128             # keeps every part file independently splittable
+  seed: 20261112
+  sizes_gb: [1, 2, 5, 10]
+  codecs: [none, snappy, lz4, gzip, zstd]
+
+# --------------------------------------------------------------------------
+# Compression
+# --------------------------------------------------------------------------
+compression:
+  storage_codecs: [none, snappy, lz4, gzip, zstd]
+  # gzip is absent on purpose: spark.io.compression.codec accepts only
+  # lz4 / lzf / snappy / zstd. Report the asymmetry, do not work around it.
+  shuffle_codecs: [none, snappy, lz4, zstd]
+  default_codec: snappy    # the codec used when a scenario varies something else
+  zstd_level: 3
+
+  # Brief section 5.3: storage x communication on/off
+  configs:
+    C0: {storage: false, communication: false}
+    C1: {storage: true,  communication: false}
+    C2: {storage: false, communication: true}
+    C3: {storage: true,  communication: true}
+
+# --------------------------------------------------------------------------
+# Workloads, brief section 3
+# --------------------------------------------------------------------------
+apps:
+  a1_io:
+    desc: "I/O-bound: full scan, cheap predicate, groupBy(ip).count()"
+    expect: "low CPU, disk read at device limit, moderate shuffle"
+  a2_cpu:
+    desc: "CPU-bound: regex signature scan per record, small aggregate"
+    expect: "CPU saturated on all cores, disk mostly idle"
+    sig_rules: 25
+  a3_balanced:
+    desc: "Balanced: parse fields, global sort by key, write full output"
+    expect: "both high; shuffle volume ~= input volume"
+
+# --------------------------------------------------------------------------
+# Scenarios, the run matrix. 252 runs, about 12 machine hours.
+# --------------------------------------------------------------------------
+scenarios:
+  S0:
+    tag: workload_characterisation
+    purpose: "Brief s.3: prove each app has the claimed resource profile."
+    apps: [a1_io, a2_cpu, a3_balanced]
+    sizes_gb: [5]
+    configs: [C0]
+    reps: 3                                             # 9 runs
+
+  S1:
+    tag: storage_compression
+    purpose: "Brief s.5.1 and 5.4: storage codec sweep, then size sweep."
+    blocks:
+      - name: codec_sweep
+        apps: [a1_io, a2_cpu, a3_balanced]
+        sizes_gb: [5]
+        configs: [C0, C1]
+        storage_codecs: [snappy, lz4, gzip, zstd]
+        reps: 3                                         # 9 + 36 = 45 runs
+      - name: size_sweep
+        apps: [a1_io, a2_cpu, a3_balanced]
+        sizes_gb: [1, 2, 5, 10]
+        configs: [C0, C1]
+        storage_codecs: [snappy, gzip]
+        reps: 3                                         # 36 + 72 = 108 runs
+
+  S2:
+    tag: communication_compression
+    purpose: "Brief s.5.2: shuffle codecs, plus the bandwidth crossover."
+    blocks:
+      - name: shuffle_codec_sweep
+        apps: [a1_io, a2_cpu, a3_balanced]
+        sizes_gb: [5]
+        configs: [C0, C2]
+        shuffle_codecs: [snappy, lz4, zstd]
+        reps: 3                                         # 9 + 27 = 36 runs
+      - name: bandwidth_crossover
+        apps: [a3_balanced]
+        sizes_gb: [5]
+        configs: [C0, C2]
+        shuffle_codecs: [snappy]
+        bw_limit_mbit: [0, 1000, 100]                   # 0 = unthrottled
+        reps: 3                                         # 18 runs
+
+  S3:
+    tag: combined_compression
+    purpose: "Brief s.5.3: does enabling both levels help or just cost CPU?"
+    apps: [a1_io, a2_cpu, a3_balanced]
+    sizes_gb: [5]
+    configs: [C0, C1, C2, C3]
+    storage_codecs: [snappy]
+    shuffle_codecs: [snappy]
+    reps: 3                                             # 36 runs
+
+# 252 runs planned. The a2_cpu points at 5 GiB in the size sweep repeat the
+# codec sweep exactly, so they were not run a second time and runs.csv holds
+# 243 rows. The C0 baseline at 5 GiB recurs in S0, S1, S2 and S3, 45 runs.
+
+# --------------------------------------------------------------------------
+# Cluster, must stay identical across every run that gets compared
+# --------------------------------------------------------------------------
+cluster:
+  num_workers: 3
+  executor_cores: 2
+  executor_memory: "5g"
+  driver_memory: "4g"
+  dfs_replication: 2       # held constant: it changes write I/O and network
+  network_interface: auto  # set_bandwidth.sh shapes each node's default-route device
+
+spark_conf:
+  spark.local.dir: "/data/spark-local"
+  spark.eventLog.enabled: "true"
+  spark.eventLog.dir: "hdfs:///spark-logs"
+  spark.sql.files.maxPartitionBytes: "134217728"
+  spark.shuffle.spill.compress: "true"
+  spark.broadcast.compress: "true"
+
+# --------------------------------------------------------------------------
+# Measurement hygiene
+# --------------------------------------------------------------------------
+measurement:
+  drop_os_cache: true      # between runs, on every worker
+  sysmetrics_interval_s: 1
+  results_dir: "results/main"
